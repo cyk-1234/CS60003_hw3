@@ -1,0 +1,265 @@
+import torch
+from torch.utils.data import DataLoader
+import fused_ssim
+from torchmetrics.image import psnr
+from tqdm import tqdm
+import numpy as np
+import math
+import os
+import torch.cuda.nvtx as nvtx
+import matplotlib.pyplot as plt
+import json
+import swanlab
+
+from .. import arguments
+from .. import data
+from .. import io_manager
+from .. import scene
+from . import optimizer
+from .. import render
+from ..utils.statistic_helper import StatisticsHelperInst
+from . import densify
+from .. import utils
+
+def __l1_loss(network_output:torch.Tensor, gt:torch.Tensor)->torch.Tensor:
+    return torch.abs((network_output - gt)).mean()
+
+def start(lp:arguments.ModelParams,op:arguments.OptimizationParams,pp:arguments.PipelineParams,dp:arguments.DensifyParams,
+          test_epochs=[],save_ply=[],save_checkpoint=[],start_checkpoint:str=None):
+    
+    cameras_info:dict[int,data.CameraInfo]=None
+    camera_frames:list[data.ImageFrame]=None
+    cameras_info,camera_frames,init_xyz,init_color=io_manager.load_colmap_result(lp.source_path,lp.images)#lp.sh_degree,lp.resolution
+
+    #preload
+    for camera_frame in camera_frames:
+        camera_frame.load_image(lp.resolution)
+
+    #Dataset
+    if lp.eval:
+        if os.path.exists(os.path.join(lp.source_path,"train_test_split.json")):
+            with open(os.path.join(lp.source_path,"train_test_split.json"), "r") as file:
+                train_test_split = json.load(file)
+                training_frames=[c for c in camera_frames if c.name in train_test_split["train"]]
+                test_frames=[c for c in camera_frames if c.name in train_test_split["test"]]
+        else:
+            training_frames=[c for idx, c in enumerate(camera_frames) if idx % 8 != 0]
+            test_frames=[c for idx, c in enumerate(camera_frames) if idx % 8 == 0]
+    else:
+        training_frames=camera_frames
+        test_frames=None
+    trainingset=data.CameraFrameDataset(cameras_info,training_frames,lp.resolution,pp.device_preload)
+    train_loader = DataLoader(trainingset, batch_size=1,shuffle=True,pin_memory=not pp.device_preload)
+    test_loader=None
+    if lp.eval:
+        testset=data.CameraFrameDataset(cameras_info,test_frames,lp.resolution,pp.device_preload)
+        test_loader = DataLoader(testset, batch_size=1,shuffle=False,pin_memory=not pp.device_preload)
+    norm_trans,norm_radius=trainingset.get_norm()
+    frames_buffer=data.FramesBuffer(trainingset)
+
+    #torch parameter
+    cluster_origin=None
+    cluster_extend=None
+    init_points_num=init_xyz.shape[0]
+    if start_checkpoint is None:
+        init_xyz=torch.tensor(init_xyz,dtype=torch.float32,device='cuda')
+        init_color=torch.tensor(init_color,dtype=torch.float32,device='cuda')
+        xyz,scale,rot,sh_0,sh_rest,opacity=scene.create_gaussians(init_xyz,init_color,lp.sh_degree)
+        if pp.cluster_size:
+            xyz,scale,rot,sh_0,sh_rest,opacity=scene.cluster.cluster_points(pp.cluster_size,xyz,scale,rot,sh_0,sh_rest,opacity)
+        xyz=torch.nn.Parameter(xyz)
+        scale=torch.nn.Parameter(scale)
+        rot=torch.nn.Parameter(rot)
+        sh_0=torch.nn.Parameter(sh_0)
+        sh_rest=torch.nn.Parameter(sh_rest)
+        opacity=torch.nn.Parameter(opacity)
+        opt,schedular=optimizer.get_optimizer(xyz,scale,rot,sh_0,sh_rest,opacity,norm_radius,op,pp)
+        start_epoch=0
+    else:
+        xyz,scale,rot,sh_0,sh_rest,opacity,start_epoch,opt,schedular=io_manager.load_checkpoint(start_checkpoint)
+    if pp.cluster_size:
+        cluster_origin,cluster_extend=scene.cluster.get_cluster_AABB(xyz,scale.exp(),torch.nn.functional.normalize(rot,dim=0))
+    actived_sh_degree=0
+
+    #learnable view matrix
+    if op.learnable_viewproj:
+        noise_extr=torch.cat([frame.extr_params[None,:] for frame in trainingset.frames])
+        denoised_training_extr=torch.nn.Embedding(noise_extr.shape[0],noise_extr.shape[1],_weight=noise_extr.clone(),sparse=True)
+        noise_intr=torch.tensor(list(trainingset.cameras.values())[0].intr_params,dtype=torch.float32,device='cuda').unsqueeze(0)
+        denoised_training_intr=torch.nn.Parameter(torch.tensor(list(trainingset.cameras.values())[0].intr_params,dtype=torch.float32,device='cuda').unsqueeze(0))#todo fix multi cameras
+        view_opt=torch.optim.SparseAdam(denoised_training_extr.parameters(),lr=1e-4)
+        proj_opt=torch.optim.Adam([denoised_training_intr,],lr=1e-5)
+
+    #init
+    total_epoch=int(op.iterations/len(trainingset))
+    if dp.densify_until<0:
+        dp.densify_until=int(total_epoch*0.8/dp.opacity_reset_interval)*dp.opacity_reset_interval+1
+    density_controller=densify.DensityControllerTamingGS(norm_radius,dp,pp.cluster_size>0,init_points_num)
+    StatisticsHelperInst.reset(xyz.shape[-2],xyz.shape[-1],density_controller.is_densify_actived)
+
+    # SwanLab 初始化
+    scene_name = os.path.basename(lp.source_path.rstrip('/'))
+    swanlab.init(
+        project="hw3-3dgs-scene-reconstruction",
+        experiment_name=f"{scene_name}",
+        config={
+            "iterations": op.iterations,
+            "position_lr_init": op.position_lr_init,
+            "position_lr_final": op.position_lr_final,
+            "position_lr_max_steps": op.position_lr_max_steps,
+            "sh_degree": lp.sh_degree,
+            "target_primitives": dp.target_primitives,
+            "cluster_size": pp.cluster_size,
+            "eval": lp.eval,
+        },
+        logdir=os.path.join(lp.model_path, "swanlog"),
+    )
+    global_step = 0
+
+    progress_bar = tqdm(total=op.iterations, desc="Training iterations")
+
+    for epoch in range(start_epoch,total_epoch):
+
+        with torch.no_grad():
+            if pp.cluster_size>0 and (epoch-1)%dp.densification_interval==0:
+                xyz,scale,rot,sh_0,sh_rest,opacity=scene.spatial_refine(pp.cluster_size>0,opt,xyz)
+                cluster_origin,cluster_extend=scene.cluster.get_cluster_AABB(xyz,scale.exp(),torch.nn.functional.normalize(rot,dim=0))
+            if actived_sh_degree<lp.sh_degree:
+                actived_sh_degree=min(int(epoch/5),lp.sh_degree)
+        torch.cuda.synchronize()
+        progress_bar.set_description(f"Epoch {epoch+1}/{total_epoch}")
+        with StatisticsHelperInst.try_start(epoch):
+            for view_matrix,proj_matrix,frustumplane,gt_image,idx_tensor in train_loader:
+                view_matrix=view_matrix.cuda()
+                proj_matrix=proj_matrix.cuda()
+                frustumplane=frustumplane.cuda()
+                gt_image=gt_image.cuda()/255.0
+                
+                if op.learnable_viewproj:
+                    #fix view matrix
+                    idx_tensor=idx_tensor.cuda()
+                    extr=denoised_training_extr(idx_tensor)
+                    intr=denoised_training_intr
+                    view_matrix,proj_matrix,viewproj_matrix,frustumplane=utils.wrapper.CreateViewProj.apply(extr,intr,gt_image.shape[2],gt_image.shape[3],0.01,5000)
+
+                #cluster culling 
+                (
+                    visible_chunkid,visible_chunks_num,
+                    culled_xyz,culled_scale,culled_rot,culled_color,culled_opacity
+                )=render.render_preprocess(
+                    cluster_origin,cluster_extend,frustumplane,view_matrix,
+                    xyz,scale,rot,sh_0,sh_rest,opacity,
+                    frames_buffer.feedback_visible_chunks_num,idx_tensor,
+                    pp,actived_sh_degree
+                )
+
+                valid_length=None
+                if visible_chunks_num is not None:
+                    valid_length=visible_chunks_num*pp.cluster_size
+                img,transmitance,depth,normal,primitive_visible=render.render(
+                    view_matrix,proj_matrix,
+                    culled_xyz,culled_scale,culled_rot,culled_color,culled_opacity,
+                    valid_length,frames_buffer.feedback_binning_allocate_size,idx_tensor,
+                    actived_sh_degree,gt_image.shape[2:],pp
+                )
+                
+                loss=fused_ssim.fused_l1_ssim_loss(img,gt_image)
+                if op.reg_weight>0.0:
+                    loss+=(culled_scale).square().mean()*op.reg_weight
+                if pp.enable_transmitance:
+                    loss+=(1-transmitance).abs().mean()
+                loss.backward()
+                if StatisticsHelperInst.bStart:
+                    StatisticsHelperInst.backward_callback()
+                if pp.sparse_grad:
+                    opt.step(visible_chunkid,visible_chunks_num,primitive_visible)
+                else:
+                    opt.step()
+                opt.zero_grad(set_to_none = True)
+                if op.learnable_viewproj:
+                    view_opt.step()
+                    view_opt.zero_grad()
+                    # proj_opt.step()
+                    # proj_opt.zero_grad()
+                schedular.step()
+                progress_bar.update(1)
+
+                # SwanLab: 记录每步 loss 和学习率
+                global_step += 1
+                current_lr = schedular.get_last_lr()[0]
+                swanlab.log({
+                    "train/loss": loss.item(),
+                    "train/lr": current_lr,
+                }, step=global_step)
+
+        if epoch in test_epochs:
+            with torch.no_grad():
+                _cluster_origin=None
+                _cluster_extend=None
+                if pp.cluster_size:
+                    _cluster_origin,_cluster_extend=scene.cluster.get_cluster_AABB(xyz,scale.exp(),torch.nn.functional.normalize(rot,dim=0))
+                psnr_metrics=psnr.PeakSignalNoiseRatio(data_range=(0.0,1.0)).cuda()
+                loaders={"Trainingset":train_loader}
+                if lp.eval:
+                    loaders["Testset"]=test_loader
+                for name,loader in loaders.items():
+                    psnr_list=[]
+                    for view_matrix,proj_matrix,frustumplane,gt_image,idx in loader:
+                        view_matrix=view_matrix.cuda()
+                        proj_matrix=proj_matrix.cuda()
+                        frustumplane=frustumplane.cuda()
+                        gt_image=gt_image.cuda()/255.0
+                        idx=idx.cuda()
+                        if op.learnable_viewproj:
+                            if name=="Trainingset":
+                                #fix view matrix
+                                extr=denoised_training_extr(idx)
+                                intr=denoised_training_intr
+                            else:
+                                nearest_idx=(extr-denoised_training_extr._parameters['weight']).abs().sum(dim=1).argmin()
+                                delta=denoised_training_extr(nearest_idx)-noise_extr[nearest_idx]
+                                extr=extr+delta
+                            view_matrix,proj_matrix,viewproj_matrix,frustumplane=utils.wrapper.CreateViewProj.apply(extr,intr,gt_image.shape[2],gt_image.shape[3],0.01,5000)
+
+                        #cluster culling
+                        visible_chunkid,visible_chunks_num,culled_xyz,culled_scale,culled_rot,culled_color,culled_opacity=render.render_preprocess(cluster_origin,cluster_extend,frustumplane,view_matrix,xyz,scale,rot,sh_0,sh_rest,opacity,None,idx,pp,actived_sh_degree)
+                        img,transmitance,depth,normal,primitive_visible=render.render(view_matrix,proj_matrix,culled_xyz,culled_scale,culled_rot,culled_color,culled_opacity,
+                                                                    None,None,idx,
+                                                                    actived_sh_degree,gt_image.shape[2:],pp)
+                        psnr_list.append(psnr_metrics(img,gt_image).unsqueeze(0))
+                    psnr_mean = torch.concat(psnr_list, dim=0).mean()
+                    tqdm.write("\n[EPOCH {}] {} Evaluating: PSNR {}".format(epoch,name,psnr_mean))
+                    # SwanLab: 记录评估 PSNR
+                    swanlab.log({f"eval/psnr_{name.lower()}": psnr_mean.item()}, step=global_step)
+
+        xyz,scale,rot,sh_0,sh_rest,opacity=density_controller.step(opt,epoch)  
+
+        # SwanLab: 记录高斯球数量
+        gaussian_count = xyz.shape[-1] if pp.cluster_size == 0 else xyz.shape[-1] * xyz.shape[-2]
+        swanlab.log({"train/gaussian_count": gaussian_count}, step=global_step)  
+
+        if epoch in save_ply or epoch==total_epoch-1:
+            if epoch==total_epoch-1:
+                torch.cuda.synchronize()
+                progress_bar.close()
+                print("{} takes: {}".format(lp.model_path,progress_bar.format_dict['elapsed']))
+                save_path=os.path.join(lp.model_path,"point_cloud","finish")
+            else:
+                save_path=os.path.join(lp.model_path,"point_cloud","iteration_{}".format(epoch))    
+
+            if pp.cluster_size:
+                tensors=scene.cluster.uncluster(xyz,scale,rot,sh_0,sh_rest,opacity)
+            else:
+                tensors=xyz,scale,rot,sh_0,sh_rest,opacity
+            param_nyp=[]
+            for tensor in tensors:
+                param_nyp.append(tensor.detach().cpu().numpy())
+            io_manager.save_ply(os.path.join(save_path,"point_cloud.ply"),*param_nyp)
+            if op.learnable_viewproj:
+                torch.save(list(denoised_training_extr.parameters())+[denoised_training_intr],os.path.join(save_path,"viewproj.pth"))
+
+        if epoch in save_checkpoint:
+            io_manager.save_checkpoint(lp.model_path,epoch,opt,schedular)
+    
+    swanlab.finish()
+    return
